@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+  theme|language) ;;
+  *)
+    cat >&2 <<'TXT'
+usage: config theme [NAME|toggle]
+       config language [list|add CODE|remove CODE|search WORD]
+TXT
+    exit 1 ;;
+esac
+
+if [ "$cmd" = language ]; then
+  exec python3 - "$@" <<'PY'
+import ast, re, subprocess, sys
+
+SCHEMA = 'org.gnome.desktop.input-sources'
+LST = '/usr/share/X11/xkb/rules/evdev.lst'
+USAGE = 'usage: config language [list|add CODE|remove CODE|search WORD]'
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def layouts():
+    names, section = {}, ''
+    for line in open(LST, encoding='utf-8'):
+        if line.startswith('!'):
+            section = line[1:].strip()
+        elif section == 'layout' and line.strip():
+            code, name = line.split(None, 1)
+            names[code] = name.strip()
+        elif section == 'variant' and line.strip():
+            m = re.match(r'\s*(\S+)\s+(\S+):\s*(.*)', line)
+            if m:
+                names[m[2] + '+' + m[1]] = m[3].strip()
+    return names
+
+def get():
+    out = subprocess.run(['gsettings', 'get', SCHEMA, 'sources'], check=True, capture_output=True, text=True).stdout
+    return ast.literal_eval(out.replace('@a(ss)', '').strip())
+
+def put(src):
+    subprocess.run(['gsettings', 'set', SCHEMA, 'sources', repr(src)], check=True)
+
+names = layouts()
+args = sys.argv[1:] or ['list']
+cmd, rest = args[0], args[1:]
+src = get()
+
+if cmd == 'list' and not rest:
+    pass
+elif cmd == 'search' and rest:
+    q = ' '.join(rest).lower()
+    hits = [(c, n) for c, n in names.items() if q in n.lower() or q == c.lower()]
+    for c, n in hits:
+        print(f'{c:20} {n}')
+    sys.exit(0 if hits else 1)
+elif cmd == 'add' and len(rest) == 1:
+    code = rest[0]
+    if code not in names:
+        die(f'unknown layout: {code} (try: config language search WORD)')
+    if ('xkb', code) not in src:
+        src.append(('xkb', code))
+        put(src)
+elif cmd == 'remove' and len(rest) == 1:
+    left = [s for s in src if s[1] != rest[0]]
+    if len(left) == len(src):
+        die(f'{rest[0]} is not added')
+    if not left:
+        die('cannot remove the last language')
+    src = left
+    put(src)
+else:
+    die(USAGE)
+
+for _, code in src:
+    print(f'{code:20} {names.get(code, "")}')
+PY
+fi
+
+state="$HOME/.config/themes/current"
+cur=$(cat "$state" 2>/dev/null || echo catppuccin)
+
+# themes=(catppuccin github moonfly kanagawa)
+themes=(catppuccin github moonfly kanagawa tokyonight gruvbox dracula nord rosepine onedark everforest kanagawa-wave)
+
+case "${1:-toggle}" in
+  # catppuccin|github|moonfly|kanagawa) new="$1" ;;
+  catppuccin|github|moonfly|kanagawa|tokyonight|gruvbox|dracula|nord|rosepine|onedark|everforest|kanagawa-wave) new="$1" ;;
+  toggle)
+    new=${themes[0]}
+    for i in "${!themes[@]}"; do
+      [ "${themes[$i]}" = "$cur" ] && new=${themes[$(( (i + 1) % ${#themes[@]} ))]}
+    done ;;
+  # *) echo "kullanım: theme [catppuccin|github|moonfly|kanagawa|toggle]" >&2; exit 1 ;;
+  *) echo "usage: config theme [catppuccin|github|moonfly|kanagawa|tokyonight|gruvbox|dracula|nord|rosepine|onedark|everforest|kanagawa-wave|toggle]" >&2; exit 1 ;;
+esac
+
+case "$new" in
+  catppuccin) nvim_cs=catppuccin; star_pal=catppuccin_mocha ;;
+  github)     nvim_cs=github_dark_default; star_pal=github_dark ;;
+  moonfly)    nvim_cs=moonfly; star_pal=moonfly ;;
+  kanagawa)   nvim_cs=kanagawa-dragon; star_pal=kanagawa_dragon ;;
+  tokyonight) nvim_cs=tokyonight-night; star_pal=tokyonight_night ;;
+  gruvbox) nvim_cs=gruvbox; star_pal=gruvbox_dark ;;
+  dracula) nvim_cs=dracula; star_pal=dracula ;;
+  nord) nvim_cs=nord; star_pal=nord ;;
+  rosepine) nvim_cs=rose-pine; star_pal=rose_pine ;;
+  onedark) nvim_cs=onedark; star_pal=one_dark ;;
+  everforest) nvim_cs=everforest; star_pal=everforest_dark ;;
+  kanagawa-wave) nvim_cs=kanagawa-wave; star_pal=kanagawa_wave ;;
+esac
+
+mkdir -p "$(dirname "$state")"
+echo "$new" > "$state"
+
+cp "$HOME/.config/alacritty/themes/$new.toml" "$HOME/.config/alacritty/themes/current.toml"
+touch "$HOME/.config/alacritty/alacritty.toml"
+
+sed -i "s/^palette = '.*'/palette = '$star_pal'/" "$HOME/.config/starship.toml"
+
+cp "$HOME/.config/tmux/themes/$new.conf" "$HOME/.config/tmux/themes/current.conf"
+if tmux info >/dev/null 2>&1; then
+  tmux source-file "$HOME/.tmux.conf"
+fi
+
+for sock in "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/nvim.*.0; do
+  [ -S "$sock" ] || continue
+  timeout 2 nvim --server "$sock" --remote-expr "execute('colorscheme $nvim_cs')" >/dev/null 2>&1 || true
+done
+
+echo "theme: $new"
